@@ -1,9 +1,12 @@
+import base64
 import functools
 import inspect
 import io
 import json
 import queue
+import struct
 import threading
+import wave
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -19,10 +22,25 @@ from mlx_audio.audio_io import write as audio_write
 # python-multipart is required for FastAPI file uploads
 pytest.importorskip("multipart", reason="python-multipart is required for server tests")
 
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
-from mlx_audio.server import _stream_inference_results, _stream_transcription, app
-from mlx_audio.server_inference import InferenceResultChunk
+from mlx_audio.reference_registry import MAX_AUDIO_BYTES
+from mlx_audio.server import (
+    _TTSAdapterContinuousSession,
+    ModelProvider,
+    SpeechRequest,
+    SpeechTaskPayload,
+    TTSExecutionAdapter,
+    _resolve_speech_reference,
+    _stream_inference_results,
+    _stream_transcription,
+    app,
+    create_audio_reference,
+)
+from mlx_audio.server_inference import InferenceRequest, InferenceResultChunk
+from mlx_audio.tts.models.kokoro.kokoro import Model as KokoroModel
+from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model
 from mlx_audio.utils import resample_audio
 
 
@@ -112,6 +130,401 @@ def sync_mock_audio_stream_generator(input_text: str, **kwargs):
     t = np.linspace(0, duration, int(sample_rate * duration), False)
     audio_data = 0.5 * np.sin(2 * np.pi * frequency * t)
     yield MockAudioResult(audio_data.astype(np.float32), sample_rate)
+
+
+def _reference_wav_bytes(seconds: float = 1.1, sample_rate: int = 16000) -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(sample_rate)
+        output.writeframes(
+            b"".join(
+                struct.pack("<h", 500 if index % 2 else -500)
+                for index in range(int(seconds * sample_rate))
+            )
+        )
+    return buffer.getvalue()
+
+
+def _qwen_mock_model():
+    model = MagicMock()
+    model.config = SimpleNamespace(tts_model_type="base")
+    model.sample_rate = 16000
+    model.supported_speakers = []
+    model.generate = MagicMock(wraps=sync_mock_audio_stream_generator)
+    return model
+
+
+def test_reference_registry_api_requires_admin_and_redacts_pair(
+    client, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("MLX_AUDIO_REFERENCE_STORE", str(tmp_path / "registry"))
+    monkeypatch.setenv("MLX_AUDIO_REFERENCE_ADMIN_TOKEN", "secret")
+    files = {"audio": ("voice.wav", _reference_wav_bytes(), "audio/wav")}
+    data = {"name": "neutral", "transcript": "  Exact words.  "}
+
+    unauthorized = client.post("/v1/audio/references", files=files, data=data)
+    assert unauthorized.status_code == 401
+    created = client.post(
+        "/v1/audio/references",
+        files=files,
+        data=data,
+        headers={"Authorization": "Bearer secret"},
+    )
+    assert created.status_code == 201
+    record = created.json()
+    assert record["id"].startswith("ref_")
+    assert "Exact words" not in str(record)
+    assert "audio_file" not in record
+
+    listed = client.get("/v1/audio/references").json()["data"]
+    assert listed == [record]
+    assert (
+        client.patch(
+            f"/v1/audio/references/{record['id']}", json={"name": "Mia1"}
+        ).status_code
+        == 401
+    )
+    renamed = client.patch(
+        f"/v1/audio/references/{record['id']}",
+        json={"name": "Mia1"},
+        headers={"Authorization": "Bearer secret"},
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["id"] == record["id"]
+    assert renamed.json()["pair_sha256"] == record["pair_sha256"]
+    assert renamed.json()["name"] == "Mia1"
+    assert client.delete(f"/v1/audio/references/{record['id']}").status_code == 401
+    deleted = client.delete(
+        f"/v1/audio/references/{record['id']}",
+        headers={"X-MLX-Audio-Admin-Token": "secret"},
+    )
+    assert deleted.status_code == 204
+
+
+def test_tts_registered_reference_forwards_exact_pair(
+    client, mock_model_provider, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("MLX_AUDIO_REFERENCE_STORE", str(tmp_path / "registry"))
+    monkeypatch.setenv("MLX_AUDIO_REFERENCE_ADMIN_TOKEN", "secret")
+    model = _qwen_mock_model()
+    mock_model_provider.load_model = MagicMock(return_value=model)
+    transcript = "  Exact transcript.\n"
+    created = client.post(
+        "/v1/audio/references",
+        files={"audio": ("voice.wav", _reference_wav_bytes(), "audio/wav")},
+        data={"name": "neutral", "transcript": transcript},
+        headers={"Authorization": "Bearer secret"},
+    ).json()
+
+    response = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "Qwen3-TTS-Base",
+            "input": "Target text",
+            "reference_id": created["id"],
+            "response_format": "wav",
+        },
+    )
+    assert response.status_code == 200
+    _, kwargs = model.generate.call_args
+    assert kwargs["ref_text"] == transcript
+    assert isinstance(kwargs["ref_audio"], mx.array)
+    assert "lang_code" not in kwargs
+
+
+def test_tts_inline_reference_forwards_pair(client, mock_model_provider):
+    model = _qwen_mock_model()
+    mock_model_provider.load_model = MagicMock(return_value=model)
+    transcript = "Literal reference transcript."
+    response = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "Qwen3-TTS-Base",
+            "input": "Target text",
+            "reference": {
+                "audio_base64": base64.b64encode(_reference_wav_bytes()).decode(),
+                "filename": "voice.wav",
+                "transcript": transcript,
+            },
+            "response_format": "wav",
+        },
+    )
+    assert response.status_code == 200
+    _, kwargs = model.generate.call_args
+    assert kwargs["ref_text"] == transcript
+    assert isinstance(kwargs["ref_audio"], mx.array)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"ref_text": "orphan"},
+        {"voice": "Ethan", "reference_id": "ref_00000000000000000000000000000000"},
+        {"ref_audio": "https://example.test/voice.wav", "ref_text": "text"},
+        {"reference": {"audio_base64": "bad", "transcript": "text"}},
+        {
+            "reference": {
+                "audio_base64": base64.b64encode(_reference_wav_bytes()).decode(),
+                "filename": "voice.wav",
+            }
+        },
+    ],
+)
+def test_tts_rejects_invalid_reference_contract(client, mock_model_provider, payload):
+    model = _qwen_mock_model()
+    mock_model_provider.load_model = MagicMock(return_value=model)
+    response = client.post(
+        "/v1/audio/speech",
+        json={"model": "Qwen3-TTS-Base", "input": "Target", **payload},
+    )
+    assert response.status_code == 422
+
+
+def test_capabilities_report_clone_and_style_contract(client, mock_model_provider):
+    model = _qwen_mock_model()
+    mock_model_provider.load_model = MagicMock(return_value=model)
+    response = client.get("/v1/audio/capabilities?model=Qwen3-TTS-Base")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["clone_mode"] == "audio_transcript"
+    assert body["transcript_required"] is True
+    assert body["style_controls"] == []
+
+
+def test_all_reference_modes_produce_identical_model_inputs(
+    client, mock_model_provider, monkeypatch, tmp_path
+):
+    registry_root = tmp_path / "registry"
+    allowed_root = tmp_path / "allowed"
+    allowed_root.mkdir()
+    audio = _reference_wav_bytes()
+    sample = allowed_root / "voice.wav"
+    transcript_path = allowed_root / "voice.txt"
+    transcript = "  Exact reference transcript.\n"
+    sample.write_bytes(audio)
+    transcript_path.write_text(transcript, encoding="utf-8")
+    monkeypatch.setenv("MLX_AUDIO_REFERENCE_STORE", str(registry_root))
+    monkeypatch.setenv("MLX_AUDIO_REFERENCE_ADMIN_TOKEN", "secret")
+    monkeypatch.setenv("MLX_AUDIO_REFERENCE_ROOTS", str(allowed_root))
+    model = _qwen_mock_model()
+    mock_model_provider.load_model = MagicMock(return_value=model)
+    reference_id = client.post(
+        "/v1/audio/references",
+        files={"audio": ("voice.wav", audio, "audio/wav")},
+        data={"name": "neutral", "transcript": transcript},
+        headers={"Authorization": "Bearer secret"},
+    ).json()["id"]
+
+    variants = [
+        {"reference_id": reference_id},
+        {
+            "reference": {
+                "audio_base64": base64.b64encode(audio).decode(),
+                "filename": "voice.wav",
+                "transcript": transcript,
+            }
+        },
+        {"ref_audio": str(sample), "ref_text": transcript},
+        {"ref_audio": str(sample), "ref_text": str(transcript_path)},
+    ]
+    normalized = []
+    for variant in variants:
+        response = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "Qwen3-TTS-Base",
+                "input": "Target",
+                "response_format": "wav",
+                **variant,
+            },
+        )
+        assert response.status_code == 200
+        _, kwargs = model.generate.call_args
+        normalized.append((np.asarray(kwargs["ref_audio"]), kwargs["ref_text"]))
+
+    first_audio, first_text = normalized[0]
+    for candidate_audio, candidate_text in normalized[1:]:
+        np.testing.assert_array_equal(candidate_audio, first_audio)
+        assert candidate_text == first_text == transcript
+
+
+def test_normalized_reference_reaches_batch_and_continuous_payloads():
+    ref_audio = mx.array([0.0, 0.25, -0.25])
+    payload = SpeechTaskPayload(
+        request=SpeechRequest(model="qwen", input="Target"),
+        ref_audio=ref_audio,
+        ref_text="Exact transcript.",
+        reference_id="ref_0123456789abcdef0123456789abcdef",
+        pair_sha256="a" * 64,
+    )
+    request = InferenceRequest(endpoint_kind="tts", model_name="qwen", payload=payload)
+
+    adapter = TTSExecutionAdapter()
+    assert adapter._request_kwargs(request)["ref_audio"] is ref_audio
+    assert adapter._request_kwargs(request)["ref_text"] == "Exact transcript."
+    assert adapter.batch_key(request)[-3] == "a" * 64
+
+    model_session = MagicMock()
+    session = _TTSAdapterContinuousSession(
+        adapter=adapter,
+        model_session=model_session,
+    )
+    session.submit(request)
+    item = model_session.add.call_args.args[0][0]
+    assert item.ref_audio is ref_audio
+    assert item.ref_text == "Exact transcript."
+
+
+@pytest.mark.parametrize(
+    "transcript",
+    ["and/or remains spoken text", "https://example.test is spoken text"],
+)
+def test_literal_transcript_with_slash_is_not_treated_as_path(
+    client, mock_model_provider, monkeypatch, tmp_path, transcript
+):
+    allowed_root = tmp_path / "allowed"
+    allowed_root.mkdir()
+    sample = allowed_root / "voice.wav"
+    sample.write_bytes(_reference_wav_bytes())
+    monkeypatch.setenv("MLX_AUDIO_REFERENCE_ROOTS", str(allowed_root))
+    model = _qwen_mock_model()
+    mock_model_provider.load_model = MagicMock(return_value=model)
+
+    response = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "Qwen3-TTS-Base",
+            "input": "Target",
+            "ref_audio": str(sample),
+            "ref_text": transcript,
+            "response_format": "wav",
+        },
+    )
+
+    assert response.status_code == 200
+    assert model.generate.call_args.kwargs["ref_text"] == transcript
+
+
+@pytest.mark.parametrize(
+    ("default", "explicit", "expected"),
+    [("auto", None, "auto"), ("a", None, "a"), ("auto", "english", "english")],
+)
+def test_language_resolves_from_model_signature(default, explicit, expected):
+    namespace = {}
+    exec(
+        f"def generate(text, lang_code={default!r}):\n    return iter(())",
+        namespace,
+    )
+    model = SimpleNamespace(generate=namespace["generate"])
+    payload = SpeechRequest(model="model", input="Target", lang_code=explicit)
+
+    resolved = _resolve_speech_reference(payload, model=model)
+
+    assert resolved.lang_code == expected
+
+
+@pytest.mark.parametrize(
+    ("generate", "expected"),
+    [(Model.generate, "auto"), (KokoroModel.generate, "a")],
+)
+def test_language_uses_real_model_signature_defaults(generate, expected):
+    model = SimpleNamespace(generate=generate)
+    payload = SpeechRequest(model="model", input="Target")
+
+    assert _resolve_speech_reference(payload, model=model).lang_code == expected
+
+
+def test_resolved_language_is_shared_by_serial_batch_and_continuous_options():
+    payload = SpeechTaskPayload(
+        request=SpeechRequest(model="qwen", input="Target"),
+        lang_code="auto",
+    )
+    request = InferenceRequest(endpoint_kind="tts", model_name="qwen", payload=payload)
+    adapter = TTSExecutionAdapter()
+
+    assert adapter._request_kwargs(request)["lang_code"] == "auto"
+    assert adapter._build_batch_options(request).lang_code == "auto"
+    assert adapter.batch_key(request)[2] == "auto"
+
+
+def test_model_provider_preserves_config_revision():
+    model = SimpleNamespace(_model_revision="commit-deadbeef")
+    provider = ModelProvider()
+
+    with patch("mlx_audio.server.load_model", return_value=model):
+        assert provider.load_model("org/model") is model
+
+    assert model._model_revision == "commit-deadbeef"
+    assert model._mlx_audio_model_revision == "org/model"
+
+
+@pytest.mark.asyncio
+async def test_reference_upload_is_bounded_and_closed(monkeypatch):
+    monkeypatch.setenv("MLX_AUDIO_REFERENCE_ADMIN_TOKEN", "secret")
+    upload = AsyncMock()
+    upload.filename = "large.wav"
+    upload.read.return_value = b"x" * (MAX_AUDIO_BYTES + 1)
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/audio/references",
+            "headers": [(b"authorization", b"Bearer secret")],
+        }
+    )
+
+    with pytest.raises(HTTPException, match="exceeds 20 MiB"):
+        await create_audio_reference(
+            request=request,
+            audio=upload,
+            transcript="words",
+            name="large",
+            model=None,
+        )
+
+    upload.read.assert_awaited_once_with(MAX_AUDIO_BYTES + 1)
+    upload.close.assert_awaited_once()
+
+
+def test_batch_reuses_verified_pair_for_real_qwen_reference_prepare(tmp_path):
+    first_audio = mx.array([0.0, 0.25, -0.25])
+    audio_path = tmp_path / "voice.wav"
+    audio_path.write_bytes(b"representation is not read after coalescing")
+    digest = "a" * 64
+
+    def make_request(audio, pair_sha256=digest):
+        return InferenceRequest(
+            endpoint_kind="tts",
+            model_name="qwen",
+            payload=SpeechTaskPayload(
+                request=SpeechRequest(model="qwen", input="Target"),
+                ref_audio=audio,
+                ref_text="Exact transcript.",
+                pair_sha256=pair_sha256,
+            ),
+        )
+
+    requests = [make_request(first_audio), make_request(str(audio_path))]
+    ref_audios, ref_texts = TTSExecutionAdapter._coalesce_batch_references(requests)
+    assert ref_audios[0] is ref_audios[1] is first_audio
+
+    model = Model.__new__(Model)
+    model._sample_rate = 24000
+    prepared_audio, prepared_text = Model._normalize_shared_batch_refs(
+        model,
+        2,
+        ref_audios=ref_audios,
+        ref_texts=ref_texts,
+    )
+    assert prepared_audio is first_audio
+    assert prepared_text == "Exact transcript."
+
+    with pytest.raises(ValueError, match="one verified shared pair"):
+        TTSExecutionAdapter._coalesce_batch_references(
+            [requests[0], make_request(str(audio_path), pair_sha256="b" * 64)]
+        )
 
 
 def test_tts_speech(client, mock_model_provider):
