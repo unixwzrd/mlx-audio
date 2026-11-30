@@ -1,9 +1,7 @@
 name: Docs Pages
 
 on:
-  push:
-    branches:
-      - main
+  # Docs already validates every main push and PR. Publish only on request.
   workflow_dispatch:
 
 permissions:
@@ -17,7 +15,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       SITE_URL: https://blaizzy.github.io/mlx-audio/
     steps:

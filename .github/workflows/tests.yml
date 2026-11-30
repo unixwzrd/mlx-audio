@@ -4,14 +4,30 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+      - "mkdocs.yml"
+      - ".github/workflows/docs.yml"
+      - ".github/workflows/docs-pages.yml"
   pull_request:
     branches:
       - main
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+      - "mkdocs.yml"
+      - ".github/workflows/docs.yml"
+      - ".github/workflows/docs-pages.yml"
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   # Style checks run once
   style:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -32,7 +48,7 @@ jobs:
 
   # Core tests (DSP, utils)
   core:
-    runs-on: macos-14
+    runs-on: macos-15
     needs: style
     steps:
       - uses: actions/checkout@v6
@@ -58,7 +74,7 @@ jobs:
 
   # Differential tests: vendored mlx_audio.lm vs upstream mlx-lm.
   parity:
-    runs-on: macos-14
+    runs-on: macos-15
     needs: style
     steps:
       - uses: actions/checkout@v6
@@ -78,7 +94,7 @@ jobs:
   # Only verifies imports work with minimal deps installed.
   # Full tests run separately with all deps (test files import models that need extra deps).
   modular:
-    runs-on: macos-14
+    runs-on: macos-15
     needs: style
     strategy:
       fail-fast: false
@@ -105,7 +121,7 @@ jobs:
 
   # Full test suites - need all deps
   tests:
-    runs-on: macos-14
+    runs-on: macos-15
     needs: style
     strategy:
       fail-fast: false
